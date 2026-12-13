@@ -1,0 +1,107 @@
+name: edusystem
+
+services:
+  backend:
+    image: ${BACKEND_IMAGE}
+    # build:
+    #   context: ../backend
+    restart: unless-stopped
+    env_file:
+      - /etc/edusystem/compose/backend.env
+    environment:
+      SPRING_PROFILES_ACTIVE: observability
+      MANAGEMENT_SERVER_ADDRESS: 0.0.0.0
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://edusystem-db.postgres.database.azure.com:5432/edusystem?sslmode=verify-full&sslrootcert=/run/secrets/azure_postgres_root_cert"
+      JWT_PUBLIC_KEY: "file:/run/secrets/kong_jwt_public_key"
+      TLS_SERVER_CERT: "file:/run/secrets/spring_server_cert"
+      TLS_SERVER_KEY: "file:/run/secrets/spring_server_key"
+      STORAGE_PATH: "/app/data/files"
+      SPRING_JPA_SHOW_SQL: "false"
+      JAVA_TOOL_OPTIONS: "-Xms256m -Xmx512m -XX:MaxMetaspaceSize=192m"
+    ports:
+      - "8081:8081"
+    volumes:
+      - /var/lib/edusystem/files:/app/data/files
+    secrets:
+      - kong_jwt_public_key
+      - spring_server_cert
+      - spring_server_key
+      - azure_postgres_root_cert
+    dns:
+      - 168.63.129.16
+    networks: [edusystem]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  kong:
+    image: ${KONG_IMAGE}
+    # build:
+    #   context: ../backend/gateway
+    #   dockerfile: Dockerfile.kong
+    restart: unless-stopped
+    user: kong
+    read_only: true
+    security_opt: ["no-new-privileges"]
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: "/etc/kong/kong.yaml"
+      KONG_PROXY_LISTEN: "0.0.0.0:8000"
+      KONG_ADMIN_LISTEN: "127.0.0.1:8001"
+      KONG_STATUS_LISTEN: "0.0.0.0:8100"
+      KONG_PREFIX: "/var/run/kong"
+      KONG_LOG_LEVEL: "info"
+      KONG_PLUGINS: "bundled,edusystem-jwt-issuer"
+      KONG_PLUGINSERVER_NAMES: "js"
+      KONG_PLUGINSERVER_JS_SOCKET: "/var/run/kong/js_pluginserver.sock"
+      KONG_PLUGINSERVER_JS_START_CMD: "node /opt/kong-js-plugins/bin/start-plugin-server.js --kong-prefix /var/run/kong --plugins-directory /opt/kong-js-plugins/plugins --sock-name js_pluginserver.sock"
+      KONG_PLUGINSERVER_JS_QUERY_CMD: "/opt/kong-js-plugins/node_modules/.bin/kong-js-pluginserver --plugins-directory /opt/kong-js-plugins/plugins --dump-all-plugins"
+      KONG_NGINX_HTTP_CLIENT_BODY_BUFFER_SIZE: "16k"
+    volumes:
+      - /etc/edusystem/kong/kong.yaml:/etc/kong/kong.yaml:ro
+    tmpfs:
+      - /var/run/kong:rw,mode=1777,size=64m
+      - /tmp:rw,mode=1777,size=64m
+    secrets:
+      - kong_jwt_private_key
+      - kong_jwt_public_key
+      - internal_ca
+      - kong_internal_api_key
+    networks: [edusystem]
+    depends_on:
+      backend:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "kong health && node /opt/kong-js-plugins/bin/check-plugin-server.js"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+  frontend:
+    image: ${FRONTEND_IMAGE}
+    # build:
+    #   context: ../frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    networks: [edusystem]
+    depends_on:
+      kong:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+networks:
+  edusystem:
+
+secrets:
+  kong_jwt_public_key:      { file: /etc/edusystem/spring/kong-jwt-public.pem }
+  spring_server_cert:       { file: /etc/edusystem/spring/spring.pem }
+  spring_server_key:        { file: /etc/edusystem/spring/spring.key }
+  azure_postgres_root_cert: { file: /etc/edusystem/spring/azure-postgres-root.crt }
+  kong_jwt_private_key:     { file: /etc/edusystem/kong/kong-jwt-private.pem }
+  internal_ca:              { file: /etc/edusystem/kong/ca.pem }
+  kong_internal_api_key:    { file: /etc/edusystem/kong/kong-internal-api-key }
